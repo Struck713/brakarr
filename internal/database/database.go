@@ -34,7 +34,7 @@ func Open(path string) (*Database, error) {
 // Close closes the underlying database.
 func (d *Database) Close() error { return d.db.Close() }
 
-const columns = "hash, name, path, format, bit_depth, size, duration, created_at, status, skip_kind, error"
+const columns = "hash, name, path, format, bit_depth, size, duration, created_at, status, skip_kind, error, missing_at"
 
 // scanner is satisfied by both *sql.Row and *sql.Rows.
 type scanner interface{ Scan(dest ...any) error }
@@ -43,7 +43,7 @@ type scanner interface{ Scan(dest ...any) error }
 func scan(s scanner) (*media.Media, error) {
 	m := &media.Media{}
 	err := s.Scan(&m.Hash, &m.Name, &m.Path, &m.Format, &m.BitDepth, &m.Size,
-		&m.Duration, &m.CreatedAt, &m.Status, &m.SkipKind, &m.Error)
+		&m.Duration, &m.CreatedAt, &m.Status, &m.SkipKind, &m.Error, &m.MissingAt)
 	if err != nil {
 		return nil, err
 	}
@@ -81,7 +81,8 @@ func (d *Database) ClaimNext(ctx context.Context) (*media.Media, error) {
 	m, err := scan(d.db.QueryRowContext(ctx, `
 		UPDATE files
 		SET status = 'running', skip_kind = '', error = ''
-		WHERE hash = (SELECT hash FROM files WHERE status = 'pending' ORDER BY created_at, name LIMIT 1)
+		WHERE hash = (SELECT hash FROM files WHERE status = 'pending' AND missing_at IS NULL
+		              ORDER BY created_at, name LIMIT 1)
 		RETURNING `+columns))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -169,15 +170,73 @@ func (d *Database) Undefer(ctx context.Context, hash []byte) (bool, error) {
 	return n > 0, err
 }
 
-// Relocate records a file's new path. A failed job gets one more try, since
-// the move is the most likely cause of the failure.
+// Relocate records a file's new path, which also means it is present again. A failed job
+// gets one more try, since the move is the most likely cause of the failure.
 func (d *Database) Relocate(ctx context.Context, hash []byte, path, name string) error {
 	_, err := d.db.ExecContext(ctx, `
 		UPDATE files
-		SET path = ?, name = ?,
+		SET path = ?, name = ?, missing_at = NULL,
 		    error = CASE WHEN status = 'failed' THEN '' ELSE error END,
 		    status = CASE WHEN status = 'failed' THEN 'pending' ELSE status END
 		WHERE hash = ?`, path, name, hash)
+	return err
+}
+
+// ListPaths returns the hash and path of every file believed to be on disk, except ones being
+// transcoded, whose path may briefly be absent while the output replaces them.
+func (d *Database) ListPaths(ctx context.Context) ([]media.PathRef, error) {
+	rows, err := d.db.QueryContext(ctx,
+		`SELECT hash, path FROM files WHERE missing_at IS NULL AND status <> 'running'`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []media.PathRef{}
+	for rows.Next() {
+		var r media.PathRef
+		if err := rows.Scan(&r.Hash, &r.Path); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// MarkMissing flags the files with the given hashes as missing from disk, reporting how many
+// were newly flagged.
+func (d *Database) MarkMissing(ctx context.Context, hashes [][]byte) (int, error) {
+	tx, err := d.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+
+	stmt, err := tx.PrepareContext(ctx,
+		`UPDATE files SET missing_at = unixepoch() WHERE hash = ? AND missing_at IS NULL`)
+	if err != nil {
+		return 0, err
+	}
+	defer stmt.Close()
+
+	marked := 0
+	for _, hash := range hashes {
+		res, err := stmt.ExecContext(ctx, hash)
+		if err != nil {
+			return 0, err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return 0, err
+		}
+		marked += int(n)
+	}
+	return marked, tx.Commit()
+}
+
+// MarkPresent clears the missing flag of a file found on disk again.
+func (d *Database) MarkPresent(ctx context.Context, hash []byte) error {
+	_, err := d.db.ExecContext(ctx, `UPDATE files SET missing_at = NULL WHERE hash = ?`, hash)
 	return err
 }
 

@@ -6,9 +6,7 @@ Brakarr shrinks your media library by transcoding H.264 (and other) video to HEV
 - **Quality-checked.** Before replacing anything, Brakarr checks that the output is valid HEVC, has the same duration, is smaller than the source, and (optionally) scores well on VMAF.
 - **Sonarr/Radarr aware.** Replaced files are batched and reported to the apps so they rescan the affected series or movies.
 - **Hardlink-safe.** Files with more than one hardlink (for example, still seeding) are deferred until only one link remains, so no extra copy is created.
-- **Web UI.** Library, live job progress and settings live in a single web interface.
-
-> **Status:** the final "replace the original" step in `internal/pool/job_pool.go` (`replaceOriginal`) is currently commented out. Brakarr transcodes and verifies files but does not yet overwrite your originals.
+- **Web UI.** Library, live job progress, statistics and settings live in a single web interface.
 
 ## How it works
 
@@ -23,6 +21,21 @@ Brakarr shrinks your media library by transcoding H.264 (and other) video to HEV
 Files end up as `pending`, `running`, `complete`, `skipped`, `deferred` or `failed`, all visible in the UI.
 
 Failed files, and files skipped because the output was too low in quality or not smaller, can be requeued from the library or the job history. Already-HEVC and completed files cannot, since their original is gone or never needed transcoding. When files were skipped for low quality but their last score meets the current minimum VMAF (for example after lowering it), the Settings page offers to requeue them all.
+
+## Statistics
+
+The Statistics page shows:
+- how much space transcoding has saved
+- the library's size and file count
+- how much of the library is already HEVC
+- the average size change and VMAF score
+- what is left in the queue
+
+Its charts show the library's size over time next to the size it would have had without transcoding, and the space saved per day or per week. You can view the last 30 days, 90 days, year, or all time. Below the charts are breakdowns by format and status, and the transcodes that saved the most space. Hover a chart for exact values, or open **Show data** to see them as a table.
+
+After every complete scan, Brakarr saves a daily snapshot of the library's totals. When you upgrade, past snapshots are rebuilt from the dates files were found and the job history. That rebuilt history is approximate, because files deleted before the upgrade are no longer known.
+
+When a scan no longer finds a known file, Brakarr marks it as missing. Missing files are left out of the library totals and the queue, but their history and their share of the space saved are kept. If a missing file reappears, at its old path or a new one, Brakarr tracks it again. A scan that finds no media at all marks nothing missing, because an unmounted share looks the same as an empty one.
 
 ## Requirements
 

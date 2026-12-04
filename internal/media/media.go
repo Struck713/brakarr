@@ -24,6 +24,13 @@ type Media struct {
 	Status    Status
 	SkipKind  SkipKind // why it was skipped, when Status is skipped
 	Error     string   // last failure or skip reason, if any
+	MissingAt *int64   // unix seconds it was first found missing from disk; nil while present
+}
+
+// PathRef is the hash and path of a tracked file.
+type PathRef struct {
+	Hash []byte
+	Path string
 }
 
 // Requeueable reports whether the file can go back to the queue.

@@ -29,13 +29,15 @@ type Store interface {
 	controllers.Store
 	controllers.HistoryStore
 	controllers.SettingsStore
+	controllers.StatsStore
 }
 
-// NewWeb builds the web interface with its library, activity, settings and services controllers.
+// NewWeb builds the web interface with its library, activity, statistics, settings and services controllers.
 func NewWeb(db Store, pool *pool.Pool, settings *config.Store, runtime controllers.Runtime) *Web {
 	return &Web{controllers: []Controller{
 		controllers.NewLibraryController(db, pool),
 		controllers.NewActivityController(db, pool),
+		controllers.NewStatsController(db),
 		controllers.NewSettingsController(settings, runtime, db, pool),
 		controllers.NewServicesController(settings),
 	}}
