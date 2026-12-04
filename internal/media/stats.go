@@ -19,6 +19,7 @@ func (s Snapshot) Saved() int64 { return s.OriginalSize - s.TotalSize }
 type StatsSummary struct {
 	FileCount    int64
 	TotalSize    int64 // bytes
+	OriginalSize int64 // bytes had nothing present been transcoded
 	HEVCCount    int64
 	HEVCSize     int64 // bytes
 	PendingCount int64
@@ -30,6 +31,12 @@ type StatsSummary struct {
 	AvgRatio   *float64 // mean output/source size; nil with no completed jobs
 	AvgVMAF    *float64 // mean VMAF of completed jobs that measured it
 }
+
+// Bucket sizes for grouping savings over time.
+const (
+	BucketDay  = "day"
+	BucketWeek = "week" // starting Monday
+)
 
 // SavingsBucket is the space saved by the jobs completed in one day or week.
 type SavingsBucket struct {

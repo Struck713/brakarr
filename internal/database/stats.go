@@ -52,15 +52,19 @@ func (d *Database) StatsSummary(ctx context.Context) (media.StatsSummary, error)
 	var s media.StatsSummary
 	err := d.db.QueryRowContext(ctx, `
 		SELECT COUNT(*),
-		       COALESCE(SUM(size), 0),
-		       COALESCE(SUM(lower(format) = 'hevc'), 0),
-		       COALESCE(SUM(CASE WHEN lower(format) = 'hevc' THEN size ELSE 0 END), 0),
-		       COALESCE(SUM(status = 'pending'), 0),
-		       COALESCE(SUM(CASE WHEN status = 'pending' THEN size ELSE 0 END), 0),
+		       COALESCE(SUM(f.size), 0),
+		       COALESCE(SUM(COALESCE(
+		           (SELECT source_size FROM history
+		            WHERE files_hash = f.hash AND status = 'complete' ORDER BY id LIMIT 1),
+		           f.size)), 0),
+		       COALESCE(SUM(lower(f.format) = 'hevc'), 0),
+		       COALESCE(SUM(CASE WHEN lower(f.format) = 'hevc' THEN f.size ELSE 0 END), 0),
+		       COALESCE(SUM(f.status = 'pending'), 0),
+		       COALESCE(SUM(CASE WHEN f.status = 'pending' THEN f.size ELSE 0 END), 0),
 		       (SELECT COUNT(*) FROM files WHERE missing_at IS NOT NULL)
-		FROM files
-		WHERE missing_at IS NULL`).Scan(&s.FileCount, &s.TotalSize, &s.HEVCCount, &s.HEVCSize,
-		&s.PendingCount, &s.PendingSize, &s.MissingCount)
+		FROM files f
+		WHERE f.missing_at IS NULL`).Scan(&s.FileCount, &s.TotalSize, &s.OriginalSize, &s.HEVCCount,
+		&s.HEVCSize, &s.PendingCount, &s.PendingSize, &s.MissingCount)
 	if err != nil {
 		return s, err
 	}
@@ -74,17 +78,11 @@ func (d *Database) StatsSummary(ctx context.Context) (media.StatsSummary, error)
 	return s, err
 }
 
-// Bucket sizes for SavingsByBucket.
-const (
-	BucketDay  = "day"
-	BucketWeek = "week"
-)
-
 // SavingsByBucket returns the space saved by jobs completed at or after since (unix seconds),
 // grouped by local day or by week starting Monday, oldest first. Empty buckets are left out.
 func (d *Database) SavingsByBucket(ctx context.Context, since int64, bucket string) ([]media.SavingsBucket, error) {
 	start := `date(finished_at, 'unixepoch', 'localtime')`
-	if bucket == BucketWeek {
+	if bucket == media.BucketWeek {
 		start = `date(finished_at, 'unixepoch', 'localtime', '-6 days', 'weekday 1')`
 	}
 	rows, err := d.db.QueryContext(ctx, `

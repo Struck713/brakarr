@@ -1,9 +1,9 @@
 package templates
 
-
 const (
 	navLibrary  = "library"
 	navActivity = "activity"
+	navStats    = "stats"
 	navSettings = "settings"
 )
 
@@ -41,6 +41,7 @@ templ layout(active, title string) {
 				<nav class="sidebar" aria-label="Main" hx-boost="true">
 					@navLink("/", "library", "Library", active == navLibrary)
 					@navLink("/activity", "activity", "Activity", active == navActivity)
+					@navLink("/stats", "stats", "Statistics", active == navStats)
 					@navLink("/settings", "settings", "Settings", active == navSettings)
 				</nav>
 				<main class="content">
@@ -75,6 +76,8 @@ templ icon(name string) {
 				<path d="M8 4v16M16 4v16M3 9h5M3 15h5M16 9h5M16 15h5"></path>
 			case "activity":
 				<path d="M3 12h4l3-8 4 16 3-8h4"></path>
+			case "stats":
+				<path d="M4 20V10M10 20V4M16 20v-7M22 20H2"></path>
 			case "settings":
 				<circle cx="12" cy="12" r="3"></circle>
 				<path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1L7 17M17 7l2.1-2.1"></path>

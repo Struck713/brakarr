@@ -1,0 +1,530 @@
+package templates
+
+import (
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/Struck713/brakarr/internal/media"
+	"github.com/Struck713/brakarr/internal/web/charts"
+)
+
+// Selectable time ranges for the statistics charts.
+const (
+	Range30d     = "30d"
+	Range90d     = "90d"
+	Range1y      = "1y"
+	RangeAll     = "all"
+	RangeDefault = Range90d
+)
+
+var statsRanges = []struct{ ID, Label string }{
+	{Range30d, "30 days"},
+	{Range90d, "90 days"},
+	{Range1y, "1 year"},
+	{RangeAll, "All time"},
+}
+
+// StatsView is everything the statistics page shows.
+type StatsView struct {
+	Summary  media.StatsSummary
+	Charts   ChartsView
+	Formats  []media.Breakdown
+	Statuses []media.Breakdown
+	Top      []media.TopSaving
+}
+
+// ChartsView is the data behind the charts for one time range.
+type ChartsView struct {
+	Range     string
+	Bucket    string    // media.BucketDay or media.BucketWeek
+	Since     time.Time // start of the range; the zero unix time for all time
+	Today     time.Time // start of today
+	Snapshots []media.Snapshot
+	Savings   []media.SavingsBucket
+}
+
+// coord formats a chart coordinate for an SVG attribute.
+func coord(v float64) string { return fmt.Sprintf("%.1f", v) }
+
+const chartViewBox = "0 0 800 240"
+
+// axisBytes formats a byte count for an axis label, without a trailing ".0".
+func axisBytes(v float64) string {
+	return strings.Replace(formatBytes(int64(v)), ".0 ", " ", 1)
+}
+
+// parseDay reads a YYYY-MM-DD local date, returning the zero time if it is malformed.
+func parseDay(day string) time.Time {
+	t, _ := time.ParseInLocation(time.DateOnly, day, time.Local)
+	return t
+}
+
+// shortDate formats a date for an axis label, adding the year when it is not this year's.
+func shortDate(t, today time.Time) string {
+	if t.Year() != today.Year() {
+		return t.Format("Jan 2, 2006")
+	}
+	return t.Format("Jan 2")
+}
+
+func formatCount(n int64) string {
+	s := fmt.Sprint(n)
+	for i := len(s) - 3; i > 0 && s[i-1] != '-'; i -= 3 {
+		s = s[:i] + "," + s[i:]
+	}
+	return s
+}
+
+func percent(part, whole int64) string {
+	if whole <= 0 {
+		return "0%"
+	}
+	return fmt.Sprintf("%.0f%%", float64(part)/float64(whole)*100)
+}
+
+// sizeChart lays out library size and its size without transcoding over time.
+func sizeChart(v ChartsView) charts.LineChart {
+	xs := make([]float64, len(v.Snapshots))
+	size := make([]float64, len(v.Snapshots))
+	original := make([]float64, len(v.Snapshots))
+	for i, s := range v.Snapshots {
+		xs[i] = float64(parseDay(s.Day).Unix())
+		size[i] = float64(s.TotalSize)
+		original[i] = float64(s.OriginalSize)
+	}
+	return charts.NewLineChart(xs,
+		[]charts.Series{
+			{Name: "Library size", Class: "series-size", Values: size},
+			{Name: "Without transcoding", Class: "series-original", Values: original, Dashed: true},
+		},
+		true, axisBytes,
+		func(i int) string { return shortDate(parseDay(v.Snapshots[i].Day), v.Today) },
+		func(i int) string {
+			s := v.Snapshots[i]
+			when := parseDay(s.Day).Format("Mon, Jan 2, 2006")
+			if s.Day == v.Today.Format(time.DateOnly) {
+				when = "Now"
+			}
+			return fmt.Sprintf("%s\nLibrary size: %s\nWithout transcoding: %s\nSaved: %s\nFiles: %s",
+				when, formatBytes(s.TotalSize), formatBytes(s.OriginalSize), formatBytes(s.Saved()), formatCount(s.FileCount))
+		})
+}
+
+// bucketSpan is how long one savings bucket lasts.
+func bucketSpan(bucket string) time.Duration {
+	if bucket == media.BucketWeek {
+		return 7 * 24 * time.Hour
+	}
+	return 24 * time.Hour
+}
+
+// weekStart returns the Monday starting t's week.
+func weekStart(t time.Time) time.Time {
+	return t.AddDate(0, 0, -((int(t.Weekday()) + 6) % 7))
+}
+
+// bucketLabel names the bucket starting on day.
+func bucketLabel(v ChartsView, day string) string {
+	t := parseDay(day)
+	if v.Bucket == media.BucketWeek {
+		return "Week of " + t.Format("Jan 2, 2006")
+	}
+	return t.Format("Mon, Jan 2, 2006")
+}
+
+// savingsChart lays out the space saved per day or week across the range.
+func savingsChart(v ChartsView) charts.BarChart {
+	if len(v.Savings) == 0 {
+		return charts.BarChart{}
+	}
+	span := bucketSpan(v.Bucket)
+	from := v.Since
+	if v.Range == RangeAll {
+		from = parseDay(v.Savings[0].Start)
+	} else if v.Bucket == media.BucketWeek {
+		from = weekStart(from)
+	}
+	to := v.Today.Add(24 * time.Hour)
+	if v.Bucket == media.BucketWeek {
+		to = weekStart(v.Today).Add(span)
+	}
+
+	// Every bucket in the range gets a bar, empty or not, so the axis is evenly spaced.
+	saved := map[string]media.SavingsBucket{}
+	for _, b := range v.Savings {
+		saved[b.Start] = b
+	}
+	var buckets []media.SavingsBucket
+	for t := from; t.Before(to); t = t.AddDate(0, 0, int(span/(24*time.Hour))) {
+		day := t.Format(time.DateOnly)
+		b, ok := saved[day]
+		if !ok {
+			b = media.SavingsBucket{Start: day}
+		}
+		buckets = append(buckets, b)
+	}
+
+	starts := make([]float64, len(buckets))
+	values := make([]float64, len(buckets))
+	for i, b := range buckets {
+		starts[i] = float64(parseDay(b.Start).Unix())
+		values[i] = float64(b.Saved)
+	}
+	return charts.NewBarChart(starts, values, span.Seconds(), float64(from.Unix()), float64(to.Unix()),
+		axisBytes,
+		func(i int) string { return shortDate(parseDay(buckets[i].Start), v.Today) },
+		func(i int) string {
+			b := buckets[i]
+			jobs := "jobs"
+			if b.Jobs == 1 {
+				jobs = "job"
+			}
+			return fmt.Sprintf("%s\nSaved: %s\n%s %s", bucketLabel(v, b.Start), formatBytes(b.Saved), formatCount(b.Jobs), jobs)
+		})
+}
+
+func rangeURL(id string) string       { return "/stats?range=" + id }
+func rangeChartsURL(id string) string { return "/stats/charts?range=" + id }
+func savingsPeriod(bucket string) string {
+	if bucket == media.BucketWeek {
+		return "week"
+	}
+	return "day"
+}
+
+func skipKindLabel(kind media.SkipKind) string {
+	switch kind {
+	case media.SkipHEVC:
+		return "already HEVC"
+	case media.SkipQuality:
+		return "quality too low"
+	case media.SkipNotSmaller:
+		return "not smaller"
+	}
+	return ""
+}
+
+// share is v's width as a percentage of the largest value, for breakdown bars.
+func share(v, largest int64) string {
+	if largest <= 0 {
+		return "width: 0%"
+	}
+	return fmt.Sprintf("width: %.1f%%", float64(v)/float64(largest)*100)
+}
+
+func largestSize(rows []media.Breakdown) int64 {
+	var m int64
+	for _, r := range rows {
+		m = max(m, r.Size)
+	}
+	return m
+}
+
+func largestCount(rows []media.Breakdown) int64 {
+	var m int64
+	for _, r := range rows {
+		m = max(m, r.Count)
+	}
+	return m
+}
+
+func formatOrUnknown(format string) string {
+	if format == "" {
+		return "Unknown"
+	}
+	return format
+}
+
+func averageChange(ratio *float64) string {
+	if ratio == nil {
+		return "—"
+	}
+	return fmt.Sprintf("%+.0f%%", (*ratio-1)*100)
+}
+
+templ StatsPage(v StatsView) {
+	@layout(navStats, "Statistics") {
+		<div class="stats">
+			if v.Summary.MissingCount > 0 {
+				<div class="notice notice-warning">
+					{ formatCount(v.Summary.MissingCount) } files are missing from disk and are left out of the library totals.
+				</div>
+			}
+			@statTiles(v.Summary)
+			@StatsCharts(v.Charts)
+			<div class="stats-grid">
+				@formatBreakdown(v.Formats)
+				@statusBreakdown(v.Statuses)
+			</div>
+			@topSavings(v.Top)
+		</div>
+	}
+}
+
+templ statTiles(s media.StatsSummary) {
+	<div class="tiles">
+		@tile("Space saved", formatBytes(s.SpaceSaved), "across "+formatCount(s.Transcoded)+" transcodes")
+		@tile("Library size", formatBytes(s.TotalSize), formatCount(s.FileCount)+" files")
+		@tile("In HEVC", percent(s.HEVCCount, s.FileCount), formatCount(s.HEVCCount)+" files · "+percent(s.HEVCSize, s.TotalSize)+" of size")
+		@tile("Average size change", averageChange(s.AvgRatio), "Average VMAF "+formatVMAF(s.AvgVMAF))
+		@tile("Queued", formatCount(s.PendingCount)+" files", formatBytes(s.PendingSize)+" to transcode")
+	</div>
+}
+
+templ tile(label, value, detail string) {
+	<section class="tile">
+		<h2 class="tile-label">{ label }</h2>
+		<div class="tile-value">{ value }</div>
+		<div class="tile-detail">{ detail }</div>
+	</section>
+}
+
+// StatsCharts is the range picker and the charts for one range, swapped as one when the
+// range changes.
+templ StatsCharts(v ChartsView) {
+	<div id="stats-charts" class="stats-charts">
+		<nav class="range-picker" aria-label="Time range">
+			for _, r := range statsRanges {
+				<a
+					href={ templ.SafeURL(rangeURL(r.ID)) }
+					hx-get={ rangeChartsURL(r.ID) }
+					hx-target="#stats-charts"
+					hx-swap="outerHTML"
+					hx-push-url={ rangeURL(r.ID) }
+					{ currentPage(r.ID == v.Range)... }
+				>{ r.Label }</a>
+			}
+		</nav>
+		<section class="card">
+			<h2 class="card-title">Library size over time</h2>
+			if len(v.Snapshots) == 0 {
+				<div class="empty">No library data yet. A snapshot is taken after each scan.</div>
+			} else {
+				<ul class="legend">
+					<li><span class="swatch swatch-line series-size"></span>Library size</li>
+					<li><span class="swatch swatch-dashed series-original"></span>Without transcoding</li>
+					<li><span class="swatch swatch-area series-saved"></span>Saved</li>
+				</ul>
+				@lineChart(sizeChart(v), "Library size over time")
+				@sizeTable(v)
+			}
+		</section>
+		<section class="card">
+			<h2 class="card-title">Space saved per { savingsPeriod(v.Bucket) }</h2>
+			if len(v.Savings) == 0 {
+				<div class="empty">No completed transcodes in this range.</div>
+			} else {
+				@barChart(savingsChart(v), "Space saved per "+savingsPeriod(v.Bucket))
+				@savingsTable(v)
+			}
+		</section>
+	</div>
+}
+
+templ lineChart(c charts.LineChart, label string) {
+	<svg class="chart" viewBox={ chartViewBox } role="img" aria-label={ label }>
+		@yAxis(c.YTicks, c.PlotLeft(), c.PlotRight())
+		@xAxis(c.XTicks, c.PlotBottom())
+		if c.Band != "" {
+			<path class="chart-band series-saved" d={ c.Band }></path>
+		}
+		for _, l := range c.Lines {
+			<path class={ "chart-line", l.Class, templ.KV("chart-dashed", l.Dashed) } d={ l.Path }></path>
+		}
+		for _, col := range c.Columns {
+			<g class="chart-col">
+				<title>{ col.Title }</title>
+				<rect class="chart-hit" x={ coord(col.Left) } y={ coord(c.PlotTop()) } width={ coord(col.Width) } height={ coord(c.PlotBottom() - c.PlotTop()) }></rect>
+				<line class="chart-crosshair" x1={ coord(col.X) } x2={ coord(col.X) } y1={ coord(c.PlotTop()) } y2={ coord(c.PlotBottom()) }></line>
+				for _, d := range col.Dots {
+					<circle class={ "chart-dot", d.Class } cx={ coord(d.X) } cy={ coord(d.Y) } r="4"></circle>
+				}
+			</g>
+		}
+	</svg>
+}
+
+templ barChart(c charts.BarChart, label string) {
+	<svg class="chart" viewBox={ chartViewBox } role="img" aria-label={ label }>
+		@yAxis(c.YTicks, c.PlotLeft(), c.PlotRight())
+		@xAxis(c.XTicks, c.PlotBottom())
+		for _, b := range c.Bars {
+			<g class="chart-bar">
+				<title>{ b.Title }</title>
+				<rect class="chart-hit" x={ coord(b.Left) } y={ coord(c.PlotTop()) } width={ coord(b.Width) } height={ coord(c.PlotBottom() - c.PlotTop()) }></rect>
+				<path class="series-saved" d={ b.Path }></path>
+			</g>
+		}
+	</svg>
+}
+
+templ yAxis(ticks []charts.Tick, left, right float64) {
+	<g class="chart-axis">
+		for _, t := range ticks {
+			<line class="chart-grid" x1={ coord(left) } x2={ coord(right) } y1={ coord(t.Pos) } y2={ coord(t.Pos) }></line>
+			<text x={ coord(left - 8) } y={ coord(t.Pos) } text-anchor="end" dominant-baseline="middle">{ t.Label }</text>
+		}
+	</g>
+}
+
+templ xAxis(ticks []charts.Tick, bottom float64) {
+	<g class="chart-axis">
+		for i, t := range ticks {
+			<text
+				x={ coord(t.Pos) }
+				y={ coord(bottom + 18) }
+				if i == 0 && len(ticks) > 1 {
+					text-anchor="start"
+				}
+				else
+				if i == len(ticks)-1 && len(ticks) > 1 {
+					text-anchor="end"
+				} else {
+					text-anchor="middle"
+				}
+			>{ t.Label }</text>
+		}
+	</g>
+}
+
+templ sizeTable(v ChartsView) {
+	<details class="chart-data">
+		<summary>Show data</summary>
+		<div class="table-wrap">
+			<table class="table">
+				<thead>
+					<tr>
+						<th scope="col">Day</th>
+						<th scope="col">Files</th>
+						<th scope="col">Library size</th>
+						<th scope="col">Without transcoding</th>
+						<th scope="col">Saved</th>
+					</tr>
+				</thead>
+				<tbody>
+					for i := len(v.Snapshots) - 1; i >= 0; i-- {
+						<tr>
+							<td>{ v.Snapshots[i].Day }</td>
+							<td>{ formatCount(v.Snapshots[i].FileCount) }</td>
+							<td>{ formatBytes(v.Snapshots[i].TotalSize) }</td>
+							<td>{ formatBytes(v.Snapshots[i].OriginalSize) }</td>
+							<td>{ formatBytes(v.Snapshots[i].Saved()) }</td>
+						</tr>
+					}
+				</tbody>
+			</table>
+		</div>
+	</details>
+}
+
+templ savingsTable(v ChartsView) {
+	<details class="chart-data">
+		<summary>Show data</summary>
+		<div class="table-wrap">
+			<table class="table">
+				<thead>
+					<tr>
+						<th scope="col">{ strings.ToUpper(savingsPeriod(v.Bucket)[:1]) + savingsPeriod(v.Bucket)[1:] }</th>
+						<th scope="col">Jobs</th>
+						<th scope="col">Saved</th>
+					</tr>
+				</thead>
+				<tbody>
+					for i := len(v.Savings) - 1; i >= 0; i-- {
+						<tr>
+							<td>{ bucketLabel(v, v.Savings[i].Start) }</td>
+							<td>{ formatCount(v.Savings[i].Jobs) }</td>
+							<td>{ formatBytes(v.Savings[i].Saved) }</td>
+						</tr>
+					}
+				</tbody>
+			</table>
+		</div>
+	</details>
+}
+
+templ formatBreakdown(rows []media.Breakdown) {
+	<section class="card">
+		<h2 class="card-title">Formats</h2>
+		if len(rows) == 0 {
+			<div class="empty">No files yet.</div>
+		} else {
+			<ul class="breakdown">
+				for _, r := range rows {
+					<li>
+						<div class="breakdown-head">
+							<span class="breakdown-name">{ formatOrUnknown(r.Format) }</span>
+							<span class="muted">{ formatCount(r.Count) } files · { formatBytes(r.Size) }</span>
+						</div>
+						<div class="breakdown-track"><div class="breakdown-bar" style={ share(r.Size, largestSize(rows)) }></div></div>
+					</li>
+				}
+			</ul>
+		}
+	</section>
+}
+
+templ statusBreakdown(rows []media.Breakdown) {
+	<section class="card">
+		<h2 class="card-title">Status</h2>
+		if len(rows) == 0 {
+			<div class="empty">No files yet.</div>
+		} else {
+			<ul class="breakdown">
+				for _, r := range rows {
+					{{ label, kind, iconName := statusView(r.Status) }}
+					<li>
+						<div class="breakdown-head">
+							<span class={ "breakdown-name", "status-" + kind }>
+								@icon(iconName)
+								{ label }
+								if r.SkipKind != media.SkipNone {
+									<span class="muted">({ skipKindLabel(r.SkipKind) })</span>
+								}
+							</span>
+							<span class="muted">{ formatCount(r.Count) } files · { formatBytes(r.Size) }</span>
+						</div>
+						<div class="breakdown-track"><div class="breakdown-bar" style={ share(r.Count, largestCount(rows)) }></div></div>
+					</li>
+				}
+			</ul>
+		}
+	</section>
+}
+
+templ topSavings(rows []media.TopSaving) {
+	<section class="card">
+		<h2 class="card-title">Biggest savings</h2>
+		if len(rows) == 0 {
+			<div class="empty">No completed transcodes yet.</div>
+		} else {
+			<div class="table-wrap">
+				<table class="table">
+					<thead>
+						<tr>
+							<th scope="col">Title</th>
+							<th scope="col">Source</th>
+							<th scope="col">Output</th>
+							<th scope="col">Saved</th>
+							<th scope="col">Change</th>
+							<th scope="col">Finished</th>
+						</tr>
+					</thead>
+					<tbody>
+						for _, t := range rows {
+							<tr>
+								<td class="col-title" title={ t.Path }>{ t.Name }</td>
+								<td>{ formatBytes(t.SourceSize) }</td>
+								<td>{ formatBytes(t.OutputSize) }</td>
+								<td>{ formatBytes(t.Saved()) }</td>
+								<td>{ sizeChange(t.SourceSize, &t.OutputSize) }</td>
+								<td>{ time.Unix(t.FinishedAt, 0).Format("2006-01-02 15:04") }</td>
+							</tr>
+						}
+					</tbody>
+				</table>
+			</div>
+		}
+	</section>
+}
