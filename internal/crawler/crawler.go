@@ -21,6 +21,10 @@ type Store interface {
 	Insert(ctx context.Context, m *media.Media) (bool, error)
 	Relocate(ctx context.Context, hash []byte, path, name string) error
 	Undefer(ctx context.Context, hash []byte) (bool, error)
+	ListPaths(ctx context.Context) ([]media.PathRef, error)
+	MarkMissing(ctx context.Context, hashes [][]byte) (int, error)
+	MarkPresent(ctx context.Context, hash []byte) error
+	RecordSnapshot(ctx context.Context) error
 }
 
 // Options configures a Crawler.
@@ -72,6 +76,7 @@ func (c *Crawler) Run(ctx context.Context) {
 func (c *Crawler) scan(ctx context.Context) {
 	slog.Info("crawl started", "root", c.opts.Root)
 	added := 0
+	seen := map[string]struct{}{}
 	err := filepath.WalkDir(c.opts.Root, func(path string, d fs.DirEntry, err error) error {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
@@ -89,6 +94,7 @@ func (c *Crawler) scan(ctx context.Context) {
 		if d.IsDir() || !c.wanted(path) {
 			return nil
 		}
+		seen[path] = struct{}{}
 
 		isNew, err := c.handle(ctx, path, d)
 		if err != nil {
@@ -111,9 +117,47 @@ func (c *Crawler) scan(ctx context.Context) {
 		slog.Error("crawl failed", "root", c.opts.Root, "error", err)
 	default:
 		slog.Info("crawl finished", "root", c.opts.Root, "added", added)
+		// Only a complete walk shows which files are gone.
+		c.markMissing(ctx, seen)
+		if err := c.store.RecordSnapshot(ctx); err != nil {
+			slog.Error("crawl: recording library snapshot failed", "error", err)
+		}
 	}
 	if added > 0 && c.opts.OnNew != nil {
 		c.opts.OnNew()
+	}
+}
+
+// markMissing flags the known files whose paths the last walk did not find. A walk that found
+// nothing while files are known is ignored, since an unmounted share looks the same as an
+// empty one.
+func (c *Crawler) markMissing(ctx context.Context, seen map[string]struct{}) {
+	known, err := c.store.ListPaths(ctx)
+	if err != nil {
+		slog.Error("crawl: listing known files failed", "error", err)
+		return
+	}
+	if len(seen) == 0 && len(known) > 0 {
+		slog.Warn("crawl: found no media but files are known; not marking them missing", "root", c.opts.Root)
+		return
+	}
+
+	var gone [][]byte
+	for _, k := range known {
+		if _, ok := seen[k.Path]; !ok {
+			gone = append(gone, k.Hash)
+		}
+	}
+	if len(gone) == 0 {
+		return
+	}
+	n, err := c.store.MarkMissing(ctx, gone)
+	if err != nil {
+		slog.Error("crawl: marking files missing failed", "error", err)
+		return
+	}
+	if n > 0 {
+		slog.Info("files missing from disk", "count", n)
 	}
 }
 
@@ -184,6 +228,12 @@ func (c *Crawler) reconcile(ctx context.Context, known *media.Media, path string
 		}
 		slog.Info("media moved", "from", known.Path, "to", path)
 		return known.Status == media.StatusFailed, nil
+	}
+	if known.MissingAt != nil {
+		if err := c.store.MarkPresent(ctx, known.Hash); err != nil {
+			return false, err
+		}
+		slog.Info("missing media found again", "path", path)
 	}
 	if known.Status == media.StatusDeferred && (!c.opts.SkipHardlinked || media.LinkCount(info) <= 1) {
 		return c.store.Undefer(ctx, known.Hash)
